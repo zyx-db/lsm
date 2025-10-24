@@ -1,0 +1,10 @@
+[package]
+name = "lsm_step_by_step"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+itertools = "0.14.0"
+rev_lines = "0.3.0"
+rustyline = "17.0.2"
+
