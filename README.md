@@ -21,3 +21,12 @@ also, we have to remember to read the data from our file on startup! otherwise s
 this way writes are still fast and reads are super fast as well, but now we run into the issue of possibly running out of memory for large databases.
 
 now we need to work on some way of persisting the data while only keeping some of it in memory. we want to keep data we think will be used soon.
+
+## chapter 3 - sorted log files
+
+talk about
+ - disks r bad for random reads
+ - sparse indexes (binary search for block boundaries)
+ - solving limited memory problem
+ - solving slow linear scan problem
+ - issue still with scans for nonexistent keys (hinting at bloom filters)
