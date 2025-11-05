@@ -5,42 +5,39 @@ use itertools::Itertools;
 use rev_lines::RevLines;
 use rustyline::DefaultEditor;
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
-    io::{Seek, Write},
+    io::{BufRead, BufReader, Seek, Write},
     path::PathBuf,
     time::Instant,
 };
 
+type Cache = HashMap<String, String>;
+
 struct Database {
     file: File,
+    cache: Cache,
 }
 
 impl Database {
     fn new(file: File) -> Self {
-        Database { file }
-    }
-
-    pub fn upsert(&mut self, key: String, value: String) {
-        writeln!(self.file, "{}\n{}", key, value).expect("failed to save");
-    }
-
-    pub fn get(&mut self, key: String) -> Option<String> {
-        self.file.rewind().expect("failed to rewind file");
-        let rev_lines = RevLines::new(&self.file);
-        let mut total_scanned = 0;
-
-        for (v, k) in rev_lines.into_iter().tuples() {
-            total_scanned += 1;
+        let mut cache = Cache::new();
+        let reader = BufReader::new(&file);
+        for (k, v) in reader.lines().tuples() {
             let k = k.expect("error reading key");
             let v = v.expect("error reading value");
-            if k == *key {
-                println!("--DEBUG: scanned {} lines--", total_scanned);
-                return Some(v);
-            }
+            cache.insert(k, v);
         }
+        Database { file, cache }
+    }
 
-        println!("--DEBUG: scanned {} lines--", total_scanned);
-        None
+    pub fn upsert(&mut self, key: &String, value: &String) {
+        writeln!(self.file, "{}\n{}", key, value).expect("failed to save");
+        self.cache.insert(key.clone(), value.clone());
+    }
+
+    pub fn get(&mut self, key: &String) -> Option<&String> {
+        self.cache.get(key)
     }
 }
 
@@ -108,14 +105,14 @@ fn main() {
             Some(Command::Upsert { key, value }) => {
                 let start = Instant::now();
 
-                db.upsert(key, value);
+                db.upsert(&key, &value);
 
                 dbglog!("insert took {:.2?} seconds", start.elapsed());
             }
             Some(Command::Get { key }) => {
                 let start = Instant::now();
 
-                if let Some(value) = db.get(key.clone()) {
+                if let Some(value) = db.get(&key) {
                     println!("{} EQUALS {}", key, value);
                 } else {
                     println!("NO ENTRY FOR {}", key);

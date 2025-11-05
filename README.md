@@ -12,3 +12,12 @@ writes are consistenly quick, while reads get generally worse with more records 
 
 however, implementation is as easy as can be!
 
+## chapter 2 - in memory caching
+
+moving forward we want to make reads a lot faster by avoiding searching the log file on every read. we accomplish this with an in memory data structure to help index the content. 
+
+also, we have to remember to read the data from our file on startup! otherwise some of our data will be innacessible.
+
+this way writes are still fast and reads are super fast as well, but now we run into the issue of possibly running out of memory for large databases.
+
+now we need to work on some way of persisting the data while only keeping some of it in memory. we want to keep data we think will be used soon.
