@@ -1,29 +1,38 @@
 mod debug;
 
 use crate::debug::DEBUG_LOGS;
+use chrono::prelude::*;
 use itertools::Itertools;
 use rustyline::DefaultEditor;
 use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashSet},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
 type Cache = BTreeMap<String, String>;
 const CACHE_MAX_SIZE: usize = 10;
 const INDEX_MOD_SIZE: usize = 2;
+const MAX_FILES: usize = 2;
 
 struct Database {
     wal: File,
-    metadata_file: File,
+    metadata_file: FileWithPath,
+    data_dir: PathBuf,
     data_files: Vec<(String, String)>,
     cache: Cache,
 }
 
+struct FileWithPath {
+    file: File,
+    path: PathBuf,
+}
+
 impl Database {
-    fn new(wal: File, metadata_file: File) -> Self {
+    fn new(wal: File, metadata_file: FileWithPath, data_dir: PathBuf) -> Self {
         let mut cache = Cache::new();
         let mut data_files = Vec::new();
 
@@ -37,7 +46,7 @@ impl Database {
         }
 
         {
-            let reader = BufReader::new(&metadata_file);
+            let reader = BufReader::new(&metadata_file.file);
             for (log, index) in reader.lines().tuples() {
                 let log = log.expect("error reading key");
                 let index = index.expect("error reading value");
@@ -50,6 +59,7 @@ impl Database {
             cache,
             metadata_file,
             data_files,
+            data_dir
         }
     }
 
@@ -60,6 +70,12 @@ impl Database {
         if self.cache.len() >= CACHE_MAX_SIZE {
             dbglog!("flushing!");
             self.flush_cache();
+        }
+
+        if self.data_files.len() > MAX_FILES {
+            dbglog!("compaction!");
+            self.trigger_compaction();
+            dbglog!("data_files: {:?}", self.data_files);
         }
     }
 
@@ -136,54 +152,230 @@ impl Database {
         (block_start, block_end.saturating_sub(block_start))
     }
 
-    fn flush_cache(&mut self) {
+    fn get_new_data_files(&mut self) -> (FileWithPath, FileWithPath) {
         // we move our entries into a new log
-        let entry_number = self.data_files.len();
-        let home = std::env::var("HOME").expect("HOME not set");
-        let log_path = PathBuf::from(&home).join(format!(".{}.txt", entry_number));
-        let index_path = PathBuf::from(&home).join(format!(".{}index.txt", entry_number));
+        let entry_number = Utc::now().to_string();
+        let log_path = self.data_dir.join(format!(".{}.txt", entry_number));
+        let index_path = self.data_dir.join(format!(".{}index.txt", entry_number));
 
-        let mut new_log_file = OpenOptions::new()
+        let new_log_file = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(&log_path)
             .expect("failed to open file");
 
-        let mut new_index_file = OpenOptions::new()
+        let new_index_file = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(&index_path)
             .expect("failed to open file");
 
-        let mut file_offset = 0;
-        for (idx, (key, value)) in self.cache.iter().enumerate() {
-            if idx % INDEX_MOD_SIZE == 0 {
-                writeln!(new_index_file, "{}\n{}", key, file_offset)
-                    .expect("failed to save to sparse index");
-            }
-            let entry = format!("{}\n{}\n", key, value);
-            let bytes_written = new_log_file
-                .write(entry.as_bytes())
-                .expect("failed to write to log file");
+        return (
+            FileWithPath {
+                file: new_log_file,
+                path: log_path,
+            },
+            FileWithPath {
+                file: new_index_file,
+                path: index_path,
+            },
+        );
+    }
 
-            file_offset += bytes_written;
-        }
+    fn flush_cache(&mut self) {
+        let (mut new_log_file, mut new_index_file) = self.get_new_data_files();
+
+        self.write_file(&mut new_log_file.file, &mut new_index_file.file, 0);
 
         writeln!(
-            self.metadata_file,
+            self.metadata_file.file,
             "{}\n{}",
-            log_path.display(),
-            index_path.display()
+            new_log_file.path.display(),
+            new_index_file.path.display()
         )
         .expect("failed to save");
+
         self.data_files.push((
-            log_path.display().to_string(),
-            index_path.display().to_string(),
+            new_log_file.path.display().to_string(),
+            new_index_file.path.display().to_string(),
         ));
         self.cache.clear();
         self.wal.set_len(0).expect("failed to clear wal");
+    }
+
+    fn write_file(
+        &mut self,
+        log_file: &mut File,
+        index_file: &mut File,
+        mut file_offset: usize,
+    ) -> usize {
+        for (idx, (key, value)) in self.cache.iter().enumerate() {
+            file_offset += self.write_entry(log_file, index_file, key, value, file_offset, idx)
+        }
+
+        file_offset
+    }
+
+    fn write_entry(
+        &self,
+        log_file: &mut File,
+        index_file: &mut File,
+        key: &String,
+        value: &String,
+        mut file_offset: usize,
+        item_idx: usize,
+    ) -> usize {
+        if item_idx % INDEX_MOD_SIZE == 0 {
+            writeln!(index_file, "{}\n{}", key, file_offset)
+                .expect("failed to save to sparse index");
+        }
+        let entry = format!("{}\n{}\n", key, value);
+        let bytes_written = log_file
+            .write(entry.as_bytes())
+            .expect("failed to write to log file");
+
+        file_offset += bytes_written;
+
+        file_offset
+    }
+
+    fn trigger_compaction(&mut self) {
+        let (mut log_file, mut index_file) = self.get_new_data_files();
+        dbglog!("new compacted file created!");
+        self.compact_logs(&mut log_file.file, &mut index_file.file);
+        dbglog!("compacted file made!");
+        self.rewrite_metadata(Vec::new(), &log_file.path, &index_file.path);
+        dbglog!("metadata file updated!");
+        self.cleanup_files();
+        dbglog!("files are now deleted");
+    }
+
+    fn cleanup_files(&self) {
+        let mut keep = HashSet::new();
+        for (f, i) in &self.data_files {
+            if let Some(name) = Path::new(f).file_name() {
+                keep.insert(name.to_os_string());
+            }
+            if let Some(name) = Path::new(i).file_name() {
+                keep.insert(name.to_os_string());
+            }
+        }
+
+        for entry in fs::read_dir(&self.data_dir).expect("failed to read dir") {
+            let entry = entry.unwrap();
+            let path: PathBuf = entry.path();
+
+            // Only consider regular files (skip subdirs/symlinks if any appear)
+            if path.is_file() {
+                if let Some(name) = path.file_name() {
+                    if !keep.contains(&name.to_os_string()) {
+                        dbglog!("Deleting: {}", path.display());
+                        fs::remove_file(&path).expect("failed to delete file");
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_metadata(
+        &mut self,
+        prev_files: Vec<(String, String)>,
+        compacted_file: &PathBuf,
+        compacted_idx: &PathBuf,
+    ) {
+        self.data_files.clear();
+        let tmp_path = self.metadata_file.path.with_extension("tmp");
+        let mut tmp_metadata_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&tmp_path)
+            .expect("failed to open file");
+
+        for (prev_file, prev_idx) in prev_files {
+            writeln!(
+                tmp_metadata_file,
+                "{}\n{}",
+                prev_file,
+                prev_idx
+            )
+            .expect("failed to save");
+
+            self.data_files.push((prev_file, prev_idx));
+        }
+
+        writeln!(
+            tmp_metadata_file,
+            "{}\n{}",
+            compacted_file.display(),
+            compacted_idx.display()
+        )
+        .expect("failed to save");
+        self.data_files.push((compacted_file.display().to_string(), compacted_idx.display().to_string()));
+
+        fs::rename(&tmp_path, &self.metadata_file.path).expect("failed to rename?");
+    }
+
+    fn compact_logs(&mut self, log_file: &mut File, index_file: &mut File) {
+        let mut readers = Vec::with_capacity(self.data_files.len());
+        dbglog!("trying to open {:?}", self.data_files);
+        for (f, _index) in self.data_files.iter() {
+            let file = OpenOptions::new()
+                .read(true)
+                .open(f)
+                .expect("failed to open file");
+
+            readers.push(BufReader::new(file).lines());
+        }
+
+        let mut heap: BinaryHeap<(Reverse<String>, usize, String)> = BinaryHeap::new();
+
+        for (i, r) in readers.iter_mut().enumerate() {
+            if let Some(key) = r.next() {
+                let value = r.next().expect("couldnt read value");
+
+                let key = key.expect("failed to read key");
+                let value = value.expect("failed to read key");
+                heap.push((Reverse(key), i, value));
+            }
+        }
+
+        let mut file_offset = 0;
+        let mut item_idx = 0;
+
+        while let Some((Reverse(key), idx, value)) = heap.pop() {
+            let mut advance_list = vec![idx];
+
+            loop {
+                let same_key = match heap.peek() {
+                    Some((Reverse(k), _, _)) => k == &key,
+                    None => false,
+                };
+                if !same_key {
+                    break;
+                }
+
+                let (_, idx_to_advance, _) = heap.pop().unwrap();
+                advance_list.push(idx_to_advance);
+            }
+
+            file_offset =
+                self.write_entry(log_file, index_file, &key, &value, file_offset, item_idx);
+            item_idx += 1;
+            dbglog!("writing {} {}", key, value);
+
+            for file_idx in advance_list {
+                if let Some(key) = readers[file_idx].next() {
+                    let value = readers[file_idx].next().expect("couldnt read value");
+
+                    let key = key.expect("failed to read key");
+                    let value = value.expect("failed to read key");
+                    heap.push((Reverse(key), file_idx, value));
+                }
+            }
+        }
     }
 }
 
@@ -233,8 +425,9 @@ fn main() {
     debug::set_debug_logs(debug_enable);
 
     let home = std::env::var("HOME").expect("HOME not set");
-    let wal_path = PathBuf::from(&home).join(".lsm_database.txt");
-    let metadata_path = PathBuf::from(&home).join(".lsm_metadata.txt");
+    let base_path = PathBuf::from(&home).join("lsm");
+    let wal_path = base_path.join(".lsm_database.txt");
+    let metadata_path = base_path.join(".lsm_metadata.txt");
     let mut rl = DefaultEditor::new().unwrap();
 
     let wal_file = OpenOptions::new()
@@ -251,7 +444,15 @@ fn main() {
         .open(&metadata_path)
         .expect("failed to open file");
 
-    let mut db = Database::new(wal_file, metadata_file);
+    let metadata = FileWithPath {
+        file: metadata_file,
+        path: metadata_path,
+    };
+
+    let data_dir = base_path.join("data");
+    fs::create_dir_all(&data_dir).expect("failed to create data directory");
+
+    let mut db = Database::new(wal_file, metadata, data_dir);
 
     loop {
         let command = read_user_input(&mut rl);
